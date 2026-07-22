@@ -1,11 +1,13 @@
 import prisma from '../utils/prismaClient.js'
 import createError from '../utils/createError.js'
 import { stkPush } from './mpesaService.js'
+import { io } from '../server.js'
 
-// Initiate payment
+// ================================
+// INITIATE PAYMENT
+// ================================
 export const initiatePayment = async (orderId, phone, userId) => {
 
-  // Find the order
   const order = await prisma.order.findUnique({
     where: { id: Number(orderId) }
   })
@@ -14,17 +16,14 @@ export const initiatePayment = async (orderId, phone, userId) => {
     throw createError('Order not found', 404)
   }
 
-  // Check order belongs to this customer
   if (order.customerId !== userId) {
     throw createError('You are not authorized to pay for this order', 403)
   }
 
-  // Check order is still pending
   if (order.status !== 'PENDING') {
     throw createError('This order has already been processed', 400)
   }
 
-  // Check payment doesn't already exist
   const existingPayment = await prisma.payment.findUnique({
     where: { orderId: Number(orderId) }
   })
@@ -33,10 +32,8 @@ export const initiatePayment = async (orderId, phone, userId) => {
     throw createError('This order has already been paid', 400)
   }
 
-  // Send STK push
   const mpesaResponse = await stkPush(phone, order.totalAmount, orderId)
 
-  // Save payment record
   await prisma.payment.create({
     data: {
       orderId: Number(orderId),
@@ -46,12 +43,9 @@ export const initiatePayment = async (orderId, phone, userId) => {
     }
   })
 
-  // Save checkoutRequestId on order
   await prisma.order.update({
     where: { id: Number(orderId) },
-    data: {
-      checkoutRequestId: mpesaResponse.CheckoutRequestID
-    }
+    data: { checkoutRequestId: mpesaResponse.CheckoutRequestID }
   })
 
   return {
@@ -60,13 +54,14 @@ export const initiatePayment = async (orderId, phone, userId) => {
   }
 }
 
-// Handle Mpesa callback from Safaricom
+// ================================
+// HANDLE MPESA CALLBACK
+// ================================
 export const handleMpesaCallback = async (body) => {
 
   const { stkCallback } = body.Body
   const { ResultCode, ResultDesc, CheckoutRequestID, CallbackMetadata } = stkCallback
 
-  // Find order using checkoutRequestId
   const order = await prisma.order.findFirst({
     where: { checkoutRequestId: CheckoutRequestID }
   })
@@ -76,7 +71,6 @@ export const handleMpesaCallback = async (body) => {
     return
   }
 
-  // Find payment
   const payment = await prisma.payment.findUnique({
     where: { orderId: order.id }
   })
@@ -87,36 +81,47 @@ export const handleMpesaCallback = async (body) => {
   }
 
   if (ResultCode === 0) {
-    // Payment successful
     const items = CallbackMetadata.Item
     const mpesaCode = items.find(i => i.Name === 'MpesaReceiptNumber')?.Value
     const amount = items.find(i => i.Name === 'Amount')?.Value
 
-    // Update payment
     await prisma.payment.update({
       where: { id: payment.id },
-      data: {
-        status: 'COMPLETED',
-        mpesaCode: mpesaCode || null
-      }
+      data: { status: 'COMPLETED', mpesaCode: mpesaCode || null }
     })
 
-    // Update order
     await prisma.order.update({
       where: { id: order.id },
-      data: {
-        status: 'CONFIRMED',
-        mpesaCode: mpesaCode || null
-      }
+      data: { status: 'CONFIRMED', mpesaCode: mpesaCode || null }
+    })
+
+    // Notify customer — payment went through successfully
+    // They see this instantly on their screen without refreshing
+    io.to(`user_${order.customerId}`).emit('payment_confirmed', {
+      message: `Payment confirmed! Your order #${order.id} is being processed.`,
+      mpesaCode,
+      orderId: order.id
+    })
+
+    // Notify restaurant owner — new paid order ready for them
+    // They see this popup instantly on their dashboard
+    io.to(`restaurant_${order.restaurantId}`).emit('new_order', {
+      message: `Payment received! New order #${order.id} — Ksh ${order.totalAmount}`,
+      orderId: order.id
     })
 
     console.log(`✅ Payment confirmed — Mpesa code: ${mpesaCode}, Amount: Ksh ${amount}`)
 
   } else {
-    // Payment failed
     await prisma.payment.update({
       where: { id: payment.id },
       data: { status: 'FAILED' }
+    })
+
+    // Notify customer their payment failed
+    io.to(`user_${order.customerId}`).emit('payment_failed', {
+      message: `Payment failed for order #${order.id}. Please try again.`,
+      orderId: order.id
     })
 
     console.log(`❌ Payment failed — ${ResultDesc}`)

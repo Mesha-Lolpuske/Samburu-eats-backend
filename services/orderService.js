@@ -1,5 +1,6 @@
 import prisma from '../utils/prismaClient.js'
 import createError from '../utils/createError.js'
+import { io } from '../server.js'
 
 // ================================
 // PLACE AN ORDER
@@ -7,12 +8,10 @@ import createError from '../utils/createError.js'
 export const placeOrder = async (customerId, data) => {
   const { restaurantId, items, deliveryAddress, notes } = data
 
-  // 1. Validate required fields
   if (!restaurantId || !items || items.length === 0) {
     throw createError('Restaurant and items are required', 400)
   }
 
-  // 2. Check restaurant exists and is open
   const restaurant = await prisma.restaurant.findUnique({
     where: { id: Number(restaurantId) }
   })
@@ -25,8 +24,6 @@ export const placeOrder = async (customerId, data) => {
     throw createError('Restaurant is currently closed', 400)
   }
 
-  // 3. Verify all menu items exist and belong to this restaurant
-  // and calculate total amount
   let totalAmount = 0
   const orderItemsData = []
 
@@ -47,22 +44,17 @@ export const placeOrder = async (customerId, data) => {
       throw createError(`${menuItem.name} does not belong to this restaurant`, 400)
     }
 
-    // Calculate item total
     const itemTotal = menuItem.price * Number(item.quantity)
     totalAmount += itemTotal
 
     orderItemsData.push({
       menuItemId: menuItem.id,
       quantity: Number(item.quantity),
-      price: menuItem.price // save price at time of ordering
+      price: menuItem.price
     })
   }
 
-  // 4. Create order with all items in one transaction
-  // A transaction means — either everything saves or nothing saves
-  // If creating order succeeds but saving items fails — order is rolled back
   const order = await prisma.$transaction(async (tx) => {
-    // Create the order
     const newOrder = await tx.order.create({
       data: {
         customerId,
@@ -71,36 +63,33 @@ export const placeOrder = async (customerId, data) => {
         deliveryAddress: deliveryAddress || null,
         notes: notes || null,
         status: 'PENDING',
-        // Create all order items at the same time
         orderItems: {
           create: orderItemsData
         }
       },
-      // Include items and restaurant in response
       include: {
         orderItems: {
           include: {
             menuItem: {
-              select: {
-                id: true,
-                name: true,
-                price: true
-              }
+              select: { id: true, name: true, price: true }
             }
           }
         },
         restaurant: {
-          select: {
-            id: true,
-            name: true,
-            location: true,
-            phone: true
-          }
+          select: { id: true, name: true, location: true, phone: true }
         }
       }
     })
 
     return newOrder
+  })
+
+  // Notify restaurant owner instantly when a new order is placed
+  // io.to("restaurant_2") sends only to users who joined that room
+  // The restaurant owner joins "restaurant_2" when they open their dashboard
+  io.to(`restaurant_${order.restaurantId}`).emit('new_order', {
+    message: `New order received! Order #${order.id}`,
+    order
   })
 
   return order
@@ -114,20 +103,12 @@ export const getMyOrders = async (customerId) => {
     where: { customerId },
     include: {
       restaurant: {
-        select: {
-          id: true,
-          name: true,
-          location: true
-        }
+        select: { id: true, name: true, location: true }
       },
       orderItems: {
         include: {
           menuItem: {
-            select: {
-              id: true,
-              name: true,
-              price: true
-            }
+            select: { id: true, name: true, price: true }
           }
         }
       },
@@ -147,33 +128,18 @@ export const getOrderById = async (orderId, userId) => {
     where: { id: Number(orderId) },
     include: {
       restaurant: {
-        select: {
-          id: true,
-          name: true,
-          location: true,
-          phone: true,
-          ownerId: true
-        }
+        select: { id: true, name: true, location: true, phone: true, ownerId: true }
       },
       orderItems: {
         include: {
           menuItem: {
-            select: {
-              id: true,
-              name: true,
-              price: true
-            }
+            select: { id: true, name: true, price: true }
           }
         }
       },
       payment: true,
       customer: {
-        select: {
-          id: true,
-          name: true,
-          email: true,
-          phone: true
-        }
+        select: { id: true, name: true, email: true, phone: true }
       }
     }
   })
@@ -182,7 +148,6 @@ export const getOrderById = async (orderId, userId) => {
     throw createError('Order not found', 404)
   }
 
-  // Only the customer or restaurant owner can view this order
   const isCustomer = order.customerId === userId
   const isOwner = order.restaurant.ownerId === userId
 
@@ -200,21 +165,17 @@ export const updateOrderStatus = async (orderId, status, userId) => {
 
   const order = await prisma.order.findUnique({
     where: { id: Number(orderId) },
-    include: {
-      restaurant: true
-    }
+    include: { restaurant: true }
   })
 
   if (!order) {
     throw createError('Order not found', 404)
   }
 
-  // Only restaurant owner can update status
   if (order.restaurant.ownerId !== userId) {
     throw createError('You are not authorized to update this order', 403)
   }
 
-  // Validate status
   const validStatuses = ['CONFIRMED', 'PREPARING', 'READY', 'DELIVERED', 'CANCELLED']
   if (!validStatuses.includes(status)) {
     throw createError(`Invalid status. Must be one of: ${validStatuses.join(', ')}`, 400)
@@ -223,6 +184,15 @@ export const updateOrderStatus = async (orderId, status, userId) => {
   const updated = await prisma.order.update({
     where: { id: Number(orderId) },
     data: { status }
+  })
+
+  // Notify the customer instantly when restaurant updates their order status
+  // Customer joined "user_1" room after login
+  // They see status changes without refreshing
+  io.to(`user_${order.customerId}`).emit('order_status_updated', {
+    message: `Your order #${orderId} is now ${status.toLowerCase()}`,
+    orderId: Number(orderId),
+    status
   })
 
   return updated
@@ -240,12 +210,10 @@ export const cancelOrder = async (orderId, customerId) => {
     throw createError('Order not found', 404)
   }
 
-  // Only the customer who placed the order can cancel it
   if (order.customerId !== customerId) {
     throw createError('You are not authorized to cancel this order', 403)
   }
 
-  // Can only cancel if still pending
   if (order.status !== 'PENDING') {
     throw createError('You can only cancel a pending order', 400)
   }
@@ -255,6 +223,13 @@ export const cancelOrder = async (orderId, customerId) => {
     data: { status: 'CANCELLED' }
   })
 
+  // Notify customer their order was cancelled
+  io.to(`user_${customerId}`).emit('order_status_updated', {
+    message: `Your order #${orderId} has been cancelled`,
+    orderId: Number(orderId),
+    status: 'CANCELLED'
+  })
+
   return cancelled
 }
 
@@ -262,7 +237,6 @@ export const cancelOrder = async (orderId, customerId) => {
 // GET RESTAURANT ORDERS (Owner)
 // ================================
 export const getRestaurantOrders = async (restaurantId, ownerId) => {
-  // Verify owner owns this restaurant
   const restaurant = await prisma.restaurant.findUnique({
     where: { id: Number(restaurantId) }
   })
@@ -279,21 +253,12 @@ export const getRestaurantOrders = async (restaurantId, ownerId) => {
     where: { restaurantId: Number(restaurantId) },
     include: {
       customer: {
-        select: {
-          id: true,
-          name: true,
-          phone: true,
-          email: true
-        }
+        select: { id: true, name: true, phone: true, email: true }
       },
       orderItems: {
         include: {
           menuItem: {
-            select: {
-              id: true,
-              name: true,
-              price: true
-            }
+            select: { id: true, name: true, price: true }
           }
         }
       },
